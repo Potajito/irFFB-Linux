@@ -184,15 +184,17 @@ install(FILES data/car_calibrations.bin
 enable_testing()
 
 add_test(NAME dsp_unit COMMAND test_dsp)
-set_tests_properties(dsp_unit PROPERTIES
-    ENVIRONMENT "IRFFB_CALIBRATIONS_PATH=${CMAKE_CURRENT_SOURCE_DIR}/data/car_calibrations.bin"
-)
 add_test(NAME compression_unit COMMAND test_compression)
 add_test(NAME one_euro_unit COMMAND test_one_euro)
 add_test(NAME nlms_predictor_unit COMMAND test_nlms_predictor)
 add_test(NAME dynamic_damping_unit COMMAND test_dynamic_damping)
 add_test(NAME realtime_benchmarks COMMAND test_realtime_benchmarks)
 add_test(NAME insim_telemetry_replay COMMAND test_insim_telemetry_replay)
+# dsp_unit and insim_telemetry_replay load the car calibration database; point
+# them at it so they do not depend on the depth of the build directory.
+set_tests_properties(dsp_unit insim_telemetry_replay PROPERTIES
+    ENVIRONMENT "IRFFB_CALIBRATIONS_PATH=${CMAKE_CURRENT_SOURCE_DIR}/data/car_calibrations.bin"
+)
 add_test(NAME daemon_ipc_unit COMMAND test_daemon_ipc)
 add_test(NAME telemetry_unit COMMAND test_telemetry_unit)
 add_test(NAME uinput_ff_selftest COMMAND test_uinput_ff --self-test)

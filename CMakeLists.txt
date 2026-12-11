@@ -30,12 +30,18 @@ add_executable(test_evdev_ff
 )
 target_link_libraries(test_evdev_ff PRIVATE irffb_dsp)
 
+find_package(Threads REQUIRED)
+
 add_library(irffb_device STATIC
     src/device/uinput_wheel.cpp
     src/device/evdev_wheel.cpp
+    src/device/wheel_link.cpp
 )
 target_include_directories(irffb_device PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_link_libraries(irffb_device PUBLIC
+    Threads::Threads
 )
 
 add_library(irffb_dsp STATIC
@@ -58,6 +64,17 @@ add_executable(test_uinput_ff
     tools/test_uinput_ff.cpp
 )
 target_link_libraries(test_uinput_ff PRIVATE irffb_device)
+
+add_executable(test_wheel_link
+    tools/test_wheel_link.cpp
+)
+target_link_libraries(test_wheel_link PRIVATE irffb_device)
+
+# Stand-in for a physical wheel, driven over stdin by the daemon e2e test.
+add_executable(fake_wheel
+    tools/fake_wheel.cpp
+)
+target_link_libraries(fake_wheel PRIVATE irffb_device)
 
 add_executable(test_dsp
     tools/test_dsp.cpp
@@ -83,8 +100,6 @@ target_include_directories(irffb_ipc PUBLIC
 target_link_libraries(irffb_ipc PUBLIC
     irffb_config
 )
-
-find_package(Threads REQUIRED)
 
 add_executable(irffbd
     src/daemon/main.cpp
@@ -181,6 +196,7 @@ add_test(NAME insim_telemetry_replay COMMAND test_insim_telemetry_replay)
 add_test(NAME daemon_ipc_unit COMMAND test_daemon_ipc)
 add_test(NAME telemetry_unit COMMAND test_telemetry_unit)
 add_test(NAME uinput_ff_selftest COMMAND test_uinput_ff --self-test)
+add_test(NAME wheel_link_reconnect COMMAND test_wheel_link)
 
 find_package(Python3 COMPONENTS Interpreter QUIET)
 if(Python3_FOUND)
@@ -190,6 +206,6 @@ if(Python3_FOUND)
             ${CMAKE_CURRENT_SOURCE_DIR}/gui/tests
     )
     set_tests_properties(gui_and_e2e PROPERTIES
-        ENVIRONMENT "IRFFBD_BIN=$<TARGET_FILE:irffbd>;QT_QPA_PLATFORM=offscreen"
+        ENVIRONMENT "IRFFBD_BIN=$<TARGET_FILE:irffbd>;IRFFB_FAKE_WHEEL_BIN=$<TARGET_FILE:fake_wheel>;QT_QPA_PLATFORM=offscreen"
     )
 endif()

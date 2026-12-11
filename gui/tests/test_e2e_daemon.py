@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import mmap
 import os
 import signal
@@ -9,6 +10,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -26,6 +28,12 @@ from PySide6.QtWidgets import QApplication
 
 from ipc_client import IpcClient
 from ui.main_window import MainWindow
+
+# linux/input.h constants used to inspect evdev nodes
+EV_ABS = 0x03
+EV_FF = 0x15
+ABS_Y = 0x01
+FF_CONSTANT = 0x4C
 
 # irsdk_defines.h constants & struct layouts
 IRSDK_VER = 2
@@ -292,3 +300,229 @@ def test_e2e_daemon_telemetry_profile_switch_and_gui(qapp: QApplication) -> None
                 proc.terminate()
                 proc.wait(timeout=3)
             mock.close()
+
+
+def _ioc_read(kind: str, nr: int, size: int) -> int:
+    return (2 << 30) | (ord(kind) << 8) | nr | (size << 16)
+
+
+def _has_bit(bits: bytes, bit: int) -> bool:
+    return bool(bits[bit // 8] & (1 << (bit % 8)))
+
+
+def _open_node(path: str) -> int | None:
+    try:
+        return os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError:
+        return None
+
+
+def _other_ff_wheels() -> list[str]:
+    """Names of force-feedback devices other than irFFB's own virtual wheel."""
+    names = []
+    for node in sorted(Path("/dev/input").glob("event*")):
+        fd = _open_node(str(node))
+        if fd is None:
+            continue
+        try:
+            ev_bits = bytearray(8)
+            fcntl.ioctl(fd, _ioc_read("E", 0x20, len(ev_bits)), ev_bits)
+            if not _has_bit(ev_bits, EV_FF):
+                continue
+            ff_bits = bytearray(16)
+            fcntl.ioctl(fd, _ioc_read("E", 0x20 + EV_FF, len(ff_bits)), ff_bits)
+            if not _has_bit(ff_bits, FF_CONSTANT):
+                continue
+            name = bytearray(256)
+            fcntl.ioctl(fd, _ioc_read("E", 0x06, len(name)), name)
+            decoded = name.split(b"\0", 1)[0].decode("utf-8", "replace")
+            if "irFFB" not in decoded:
+                names.append(decoded)
+        finally:
+            os.close(fd)
+    return names
+
+
+def _exposes_axis(path: str, code: int) -> bool:
+    fd = _open_node(path)
+    if fd is None:
+        return False
+    try:
+        bits = bytearray(8)
+        fcntl.ioctl(fd, _ioc_read("E", 0x20 + EV_ABS, len(bits)), bits)
+    finally:
+        os.close(fd)
+    return _has_bit(bits, code)
+
+
+def _device_id(event_path: str) -> str:
+    """Kernel identity behind an event node. Changes when the device is recreated,
+    even if the kernel hands the new device the same event number."""
+    return os.path.realpath(f"/sys/class/input/{Path(event_path).name}")
+
+
+def _cpu_seconds(pid: int) -> float:
+    with open(f"/proc/{pid}/stat", "rb") as f:
+        # After "comm": state is field 3, utime is 14 and stime is 15.
+        fields = f.read().rsplit(b")", 1)[1].split()
+    return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+
+
+class FakeWheel:
+    """Drives the fake_wheel helper: a virtual wheel that can be unplugged and plugged back in."""
+
+    def __init__(self, binary: Path) -> None:
+        self.lines: list[str] = []
+        self._proc = subprocess.Popen(
+            [str(binary)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+        )
+        self._reader = threading.Thread(target=self._read, daemon=True)
+        self._reader.start()
+
+    def _read(self) -> None:
+        assert self._proc.stdout is not None
+        for line in self._proc.stdout:
+            self.lines.append(line.rstrip("\n"))
+
+    def command(self, text: str) -> None:
+        assert self._proc.stdin is not None
+        self._proc.stdin.write(text + "\n")
+        self._proc.stdin.flush()
+
+    def find(self, prefix: str, start: int = 0) -> tuple[int, str] | None:
+        for index in range(start, len(self.lines)):
+            if self.lines[index].startswith(prefix):
+                return index, self.lines[index]
+        return None
+
+    def close(self) -> None:
+        self._proc.terminate()
+        try:
+            self._proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            self._proc.kill()
+            self._proc.wait(timeout=3)
+
+
+def test_e2e_daemon_wheel_reconnect(qapp: QApplication) -> None:
+    """A wheel that disappears must not spin the daemon, and must be picked up again."""
+    irffbd_bin = _find_irffbd()
+    if not irffbd_bin.exists():
+        pytest.skip(f"irffbd binary not found at {irffbd_bin}")
+    if not os.access("/dev/uinput", os.R_OK | os.W_OK):
+        pytest.skip("/dev/uinput not accessible for virtual wheel creation")
+    if _other_ff_wheels():
+        pytest.skip("a physical force-feedback device is attached; this test drives whatever wheel appears")
+    fake_wheel_bin = Path(os.environ.get("IRFFB_FAKE_WHEEL_BIN", REPO_ROOT / "build" / "fake_wheel"))
+    if not fake_wheel_bin.exists():
+        pytest.skip(f"fake_wheel helper not found at {fake_wheel_bin}")
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = Path(tmpdir)
+        sock_path = tmp / "irffb.sock"
+        proc = subprocess.Popen(
+            [
+                str(irffbd_bin),
+                "--shm",
+                str(tmp / "irsdk_mirror"),
+                "--socket",
+                str(sock_path),
+                "--config",
+                str(tmp / "profiles.ini"),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+        statuses: list[dict] = []
+        client = None
+        fake = None
+        try:
+            assert _wait_until(lambda: sock_path.exists(), timeout_s=4.0), (
+                f"irffbd failed to create socket; stderr={proc.stderr.read() if proc.poll() is not None else ''}"
+            )
+            assert proc.poll() is None
+
+            client = IpcClient(socket_path=str(sock_path), reconnect_interval_ms=100)
+            client.statusReceived.connect(statuses.append)
+            client.start()
+            assert _wait_until(lambda: bool(statuses), timeout_s=3.0)
+
+            initial = statuses[0]
+            assert initial["uinput_ready"] is True
+            assert initial["evdev_ready"] is False
+            virtual_before = str(initial["uinput_path"])
+            virtual_id_before = _device_id(virtual_before)
+            assert not _exposes_axis(virtual_before, ABS_Y)
+
+            # The wheel is powered on after the daemon: it must be picked up...
+            fake = FakeWheel(fake_wheel_bin)
+            assert _wait_until(lambda: fake.find("READY") is not None, timeout_s=5.0)
+            assert _wait_until(lambda: any(s.get("evdev_ready") for s in statuses), timeout_s=8.0), (
+                "daemon did not attach to the wheel that appeared after startup"
+            )
+            attached = [s for s in statuses if s.get("evdev_ready")][-1]
+            assert attached["evdev_name"] == "Test Rig Wheel Pro"
+            assert _wait_until(lambda: fake.find("FF") is not None, timeout_s=3.0), (
+                "daemon did not upload a force effect to the wheel"
+            )
+
+            # ...and the virtual wheel rebuilt from it, so the game can see the pedals.
+            rebuilt: list[dict] = []
+
+            def _rebuilt() -> bool:
+                rebuilt[:] = [
+                    s
+                    for s in statuses
+                    if s.get("evdev_ready") and _exposes_axis(str(s["uinput_path"]), ABS_Y)
+                ]
+                return bool(rebuilt)
+
+            assert _wait_until(_rebuilt, timeout_s=5.0), "virtual wheel was not rebuilt from the new wheel"
+            virtual_id_after = _device_id(str(rebuilt[0]["uinput_path"]))
+            assert virtual_id_after != virtual_id_before
+
+            # Unplug: the daemon must notice and stay idle.
+            fake.command("destroy")
+            assert _wait_until(
+                lambda: sum(1 for s in statuses if not s.get("evdev_ready")) >= 2, timeout_s=8.0
+            ), "daemon did not report the wheel as disconnected"
+            cpu_before = _cpu_seconds(proc.pid)
+            time.sleep(1.0)
+            cpu_used = _cpu_seconds(proc.pid) - cpu_before
+            assert cpu_used < 0.15, f"daemon used {cpu_used:.2f}s of CPU in 1s without a wheel"
+
+            # Plug it back in: it is attached again, without a second rebuild.
+            uploaded = fake.find("FF")
+            assert uploaded is not None
+            fake.command("create")
+            assert _wait_until(lambda: fake.find("READY", uploaded[0] + 1) is not None, timeout_s=5.0)
+            assert _wait_until(
+                lambda: sum(1 for s in statuses if s.get("evdev_ready")) >= 2
+                and fake.find("FF", uploaded[0] + 1) is not None,
+                timeout_s=8.0,
+            ), "daemon did not reattach to the wheel"
+            reattached = [s for s in statuses if s.get("evdev_ready")][-1]
+            assert reattached["evdev_name"] == "Test Rig Wheel Pro"
+            assert _device_id(str(reattached["uinput_path"])) == virtual_id_after
+
+            proc.send_signal(signal.SIGTERM)
+            proc.wait(timeout=5)
+            assert proc.returncode == 0
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=3)
+            if client is not None:
+                client.stop()
+            if fake is not None:
+                fake.close()

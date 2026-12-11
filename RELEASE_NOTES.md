@@ -1,5 +1,6 @@
-## irFFB Linux 0.3
+## irFFB Linux 0.4
 
-- Fixed the main window always showing version v0.1. It now shows the version of the AppImage you are running, and `--version` prints it from a terminal.
-- AppImage downloads are now named after their version, for example `irFFB-0.3-x86_64.AppImage`.
-- Release builds now verify that the bundled GUI reports the release version before publishing.
+- Fixed `irffbd` using a full CPU core after the wheel was unplugged or powered off.
+- The daemon now picks the wheel up again by itself when it is plugged back in or powered on, including a wheel base powered on after the daemon started. No restart needed.
+- When a wheel connects later, the virtual wheel is rebuilt so the game still gets its pedals and buttons. A game that was already running needs a restart to see it.
+- The GUI's wheel status now follows the physical wheel live.

@@ -5,7 +5,7 @@ Native Linux port of **irFFB** for iRacing running under **Proton / Wine**. This
 - **Direct Filter Mode (720 Hz / 360 Hz):** Intercepts iRacing's 60 Hz DirectInput FFB via a virtual `/dev/uinput` steering wheel (`irFFB Virtual Wheel`), upsamples it with a 12-tap (720 Hz) or 6-tap (360 Hz) FIR filter, and outputs directly to your physical wheel over Linux kernel `evdev`. Works 100% natively without Winecarte or telemetry; optionally injects Seat-of-Pants (SOP), understeer, and suspension bump (`use360`) cues when [Winecarte](https://github.com/) (`/dev/shm/irsdk_mirror`) is active.
 - **Predictive Mode (720 Hz / 360 Hz - Marvin Mode):** Bypasses DirectInput completely; ingests authentic 360 Hz steering physics torque from telemetry and predicts 11.5–16.7 ms forward using an NLMS adaptive filter to eliminate telemetry lag.
 - **Decoupled Architecture:**
-  - `irffbd`: Real-time C++20 daemon running the 720 Hz loop (`CLOCK_MONOTONIC`, lock-free IPC/telemetry).
+  - `irffbd`: Real-time C++20 daemon running the 720 Hz loop (`CLOCK_MONOTONIC`, lock-free IPC/telemetry). It finds the physical wheel at startup and reattaches it by itself if the wheel is unplugged, powered off, or powered on later.
   - `irffb-gui`: PySide6 (Qt 6) desktop UI communicating over `/tmp/irffb.sock`, with a built-in **System Setup...** dialog for reversible udev, systemd, and Proton configuration.
 
 ---

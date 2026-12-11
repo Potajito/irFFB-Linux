@@ -5,6 +5,7 @@
 #include <functional>
 #include <mutex>
 #include <string>
+#include <vector>
 
 struct input_event;
 
@@ -24,6 +25,13 @@ struct FfPacket
 class UinputWheel
 {
 public:
+    struct Axis
+    {
+        uint16_t code = 0;
+        int32_t min = 0;
+        int32_t max = 0;
+    };
+
     struct Config
     {
         std::string name = "irFFB Virtual Wheel";
@@ -33,6 +41,7 @@ public:
         int32_t abs_min = -32768;
         int32_t abs_max = 32767;
         uint32_t ff_effects_max = 16;
+        std::vector<Axis> extra_axes;
     };
 
     using PacketCallback = std::function<void(const FfPacket&)>;

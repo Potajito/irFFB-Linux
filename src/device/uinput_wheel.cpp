@@ -152,6 +152,15 @@ bool UinputWheel::create(const Config& config, int source_fd)
     hat_setup.code = ABS_HAT0Y;
     if (::ioctl(fd_, UI_ABS_SETUP, &hat_setup) < 0) return fail("UI_ABS_SETUP(ABS_HAT0Y)");
 
+    for (const Axis& axis : config.extra_axes) {
+        if (::ioctl(fd_, UI_SET_ABSBIT, axis.code) < 0) return fail("UI_SET_ABSBIT(extra)");
+        struct uinput_abs_setup extra {};
+        extra.code = axis.code;
+        extra.absinfo.minimum = axis.min;
+        extra.absinfo.maximum = axis.max;
+        if (::ioctl(fd_, UI_ABS_SETUP, &extra) < 0) return fail("UI_ABS_SETUP(extra)");
+    }
+
     // Clone additional ABS axes (e.g. throttle, brake, clutch) from source device if provided
     if (source_fd >= 0) {
         uint8_t abs_bits[(ABS_MAX + 7) / 8]{};

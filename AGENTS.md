@@ -48,6 +48,7 @@ This document provides context, architectural principles, and execution guidelin
 1. **Core Real-Time Daemon (`irffbd`):**
    - **Language:** Modern C++20.
    - **Strict Real-Time Rule:** The 720 Hz loop runs at a 1,380 µs cadence using `CLOCK_MONOTONIC` sleep-spin timing. Never introduce locks, disk I/O, or Python runtime inside the FFB output thread.
+   - **Physical Wheel Ownership:** The physical wheel is reached only through `WheelLink` (`src/device/wheel_link.{h,cpp}`): one permanent descriptor whose contents a supervisor thread swaps with `dup3()`, which is how an unplugged wheel is reattached without locks. The FFB thread must stick to the lock-free accessors (`setForceDi()`, `positionNormalized()`); opening and closing devices happens on the supervisor thread. `UinputWheel` is owned by the FFB thread and may only be rebuilt through the `VirtualWheelRebuild` hand-off at the top of its loop.
    - **No Legacy MSVC Assembly:** Replace any 32-bit `__asm` blocks with clean C++20 / SSE intrinsics.
 2. **Desktop GUI (`irffb-gui`):**
    - **Framework:** Python 3 + PySide6 (Qt 6).

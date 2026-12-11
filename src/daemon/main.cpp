@@ -1,7 +1,7 @@
 #include "config/settings.h"
 #include "daemon/ipc_server.h"
-#include "device/evdev_wheel.h"
 #include "device/uinput_wheel.h"
+#include "device/wheel_link.h"
 #include "dsp/car_profiles.h"
 #include "dsp/ffb_engine.h"
 #include "telemetry/irsdk_linux.h"
@@ -18,7 +18,6 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <mutex>
-#include <poll.h>
 #include <pthread.h>
 #include <sched.h>
 #include <string>
@@ -105,6 +104,16 @@ struct SharedTelemetryInput
         last_ver = cur;
         return true;
     }
+};
+
+// Hand-off to the FFB thread, which owns the virtual wheel. It services the
+// request at the top of its loop, between packets, and always answers: with a
+// result, or by clearing it on the way out.
+struct VirtualWheelRebuild
+{
+    std::atomic<int> source_fd{-1}; // fd to clone pedals/buttons from
+    std::atomic<bool> done{false};
+    std::atomic<bool> ok{false};
 };
 
 struct SharedRtMetrics
@@ -323,33 +332,43 @@ int main(int argc, char** argv)
     std::atomic<bool> broadcast_settings_req{false};
     std::chrono::steady_clock::time_point last_settings_change{};
 
-    // Initialize physical wheel (evdev)
-    EvdevWheel evdev_wheel;
+    // Physical wheel (evdev). WheelLink holds one permanent descriptor and a
+    // supervisor thread (re)attaches the wheel to it, so the daemon also picks
+    // up a wheel that is powered on after startup.
+    WheelLink wheel_link;
+    const std::string preferred_device = !device_arg.empty() ? device_arg : settings_mgr.devicePath();
     if (!no_evdev) {
-        const std::string chosen = autoSelectPhysicalDevice(
-            !device_arg.empty() ? device_arg : settings_mgr.devicePath());
-        if (!chosen.empty() && evdev_wheel.open(chosen)) {
+        if (!wheel_link.reserve()) {
+            std::fprintf(stderr, "[irffbd] Failed to reserve the physical wheel descriptor\n");
+            return 1;
+        }
+
+        const std::string chosen = autoSelectPhysicalDevice(preferred_device);
+        if (chosen.empty()) {
+            std::printf("[irffbd] No physical FF wheel found; waiting for one to appear\n");
+        } else if (wheel_link.open(chosen)) {
+            wheel_link.activate();
             std::printf("[irffbd] Physical wheel ready: %s (%s)\n",
-                        evdev_wheel.path().c_str(), evdev_wheel.name().c_str());
-        } else if (!chosen.empty()) {
-            std::fprintf(stderr, "[irffbd] Warning: could not open physical wheel %s\n", chosen.c_str());
+                        wheel_link.path().c_str(), wheel_link.name().c_str());
         } else {
-            std::printf("[irffbd] No physical FF wheel found; running virtual-only\n");
+            std::fprintf(stderr, "[irffbd] Warning: could not open physical wheel %s; waiting for one to appear\n",
+                         chosen.c_str());
         }
     }
 
     // Initialize virtual wheel (/dev/uinput), cloning capabilities from physical wheel if open
     UinputWheel uinput_wheel;
     UinputWheel::Config uinput_config{};
-    if (!uinput_wheel.create(uinput_config, evdev_wheel.isOpen() ? evdev_wheel.fd() : -1)) {
+    bool virtual_wheel_cloned = wheel_link.isConnected(); // supervisor thread only, once it runs
+    if (!uinput_wheel.create(uinput_config, virtual_wheel_cloned ? wheel_link.fd() : -1)) {
         std::fprintf(stderr, "[irffbd] Failed to create virtual wheel via /dev/uinput\n");
         return 1;
     }
     std::printf("[irffbd] Virtual wheel ready: %s\n", uinput_wheel.eventDevicePath().c_str());
 
     // Sync initial physical wheel steering position to virtual wheel
-    if (evdev_wheel.isOpen()) {
-        uinput_wheel.sendSteering(evdev_wheel.getPositionNormalized());
+    if (wheel_link.isConnected()) {
+        uinput_wheel.sendSteering(wheel_link.positionNormalized());
     }
 
     // Start UNIX socket IPC server
@@ -360,12 +379,38 @@ int main(int argc, char** argv)
     }
     std::printf("[irffbd] IPC listening on %s\n", ipc.socketPath().c_str());
 
-    const IpcStatusState status_state{
+    // Wheel status for the GUI. The strings are written by the supervisor
+    // thread only; evdev_ready is read live so a lost wheel shows at once.
+    std::mutex wheel_status_mutex;
+    IpcStatusState wheel_status{
         uinput_wheel.isOpen(),
         uinput_wheel.eventDevicePath(),
-        evdev_wheel.isOpen(),
-        evdev_wheel.path(),
-        evdev_wheel.name()
+        wheel_link.isConnected(),
+        wheel_link.path(),
+        wheel_link.name()
+    };
+    std::atomic<bool> status_dirty{true};
+    VirtualWheelRebuild virtual_rebuild;
+
+    auto publishWheelStatus = [&]() {
+        {
+            std::lock_guard<std::mutex> lk(wheel_status_mutex);
+            wheel_status.uinput_ready = uinput_wheel.isOpen();
+            wheel_status.uinput_path = uinput_wheel.eventDevicePath();
+            wheel_status.evdev_path = wheel_link.path();
+            wheel_status.evdev_name = wheel_link.name();
+        }
+        status_dirty.store(true, std::memory_order_relaxed);
+    };
+
+    auto snapshotStatus = [&]() {
+        IpcStatusState st;
+        {
+            std::lock_guard<std::mutex> lk(wheel_status_mutex);
+            st = wheel_status;
+        }
+        st.evdev_ready = wheel_link.isConnected();
+        return st;
     };
 
     // Thread 1: Real-Time 720 Hz FFB DSP Thread (no locks, no disk I/O, no socket I/O)
@@ -377,9 +422,7 @@ int main(int argc, char** argv)
         TelemetrySlot telem_slot{};
 
         auto emit_force = [&](int32_t final_force_di, bool clipped) {
-            if (evdev_wheel.isOpen()) {
-                evdev_wheel.setForceDi(final_force_di);
-            }
+            wheel_link.setForceDi(final_force_di);
             rt_metrics.out_di.store(final_force_di, std::memory_order_relaxed);
             rt_metrics.clipped.store(clipped, std::memory_order_relaxed);
             rt_metrics.sample_count.fetch_add(1, std::memory_order_relaxed);
@@ -389,13 +432,20 @@ int main(int argc, char** argv)
         };
 
         auto read_wheel_x = [&]() -> int32_t {
-            if (evdev_wheel.isOpen()) {
-                return evdev_wheel.getPositionNormalized();
-            }
-            return 0;
+            return wheel_link.positionNormalized();
         };
 
         while (g_running.load(std::memory_order_relaxed)) {
+            // A wheel appeared after startup, so the virtual wheel was built
+            // without its pedals and buttons: rebuild it from the new wheel.
+            // Only safe here, between packets and before anything is forwarded.
+            const int rebuild_source = virtual_rebuild.source_fd.exchange(-1);
+            if (rebuild_source >= 0) {
+                uinput_wheel.destroy();
+                virtual_rebuild.ok.store(uinput_wheel.create(uinput_config, rebuild_source));
+                virtual_rebuild.done.store(true, std::memory_order_release);
+            }
+
             if (rt_metrics.reset_clip_req.exchange(false, std::memory_order_relaxed)) {
                 rt_metrics.clip_count.store(0, std::memory_order_relaxed);
                 engine.resetStats();
@@ -465,9 +515,11 @@ int main(int argc, char** argv)
             }
         }
 
-        if (evdev_wheel.isOpen()) {
-            evdev_wheel.setForceDi(0);
-        }
+        // Never leave the supervisor waiting on a request we will not service.
+        virtual_rebuild.source_fd.store(-1);
+        virtual_rebuild.done.store(true, std::memory_order_release);
+
+        wheel_link.setForceDi(0);
     });
 
     CalibrationDatabase cal_db;
@@ -715,50 +767,10 @@ int main(int argc, char** argv)
 
     // Thread 3: Physical Input Forwarding Thread (physical evdev -> virtual uinput)
     std::thread input_thread([&]() {
-        if (!evdev_wheel.isOpen()) {
+        if (no_evdev) {
             return;
         }
-
-        const int evdev_fd = evdev_wheel.fd();
-        struct pollfd pfd{};
-        pfd.fd = evdev_fd;
-        pfd.events = POLLIN;
-
-        constexpr size_t kMaxEvents = 32;
-        struct input_event src_events[kMaxEvents];
-        struct input_event out_events[kMaxEvents];
-
-        while (g_running.load(std::memory_order_relaxed)) {
-            const int pr = ::poll(&pfd, 1, 20);
-            if (pr <= 0) {
-                continue;
-            }
-
-            const ssize_t n = ::read(evdev_fd, src_events, sizeof(src_events));
-            if (n <= 0) {
-                continue;
-            }
-
-            const size_t count = static_cast<size_t>(n) / sizeof(struct input_event);
-            size_t out_count = 0;
-
-            for (size_t i = 0; i < count; ++i) {
-                const auto& ev = src_events[i];
-                if (ev.type == EV_ABS && ev.code == ABS_X) {
-                    evdev_wheel.updateAbsX(ev.value);
-                    out_events[out_count] = ev;
-                    out_events[out_count].value = evdev_wheel.normalizeAbsX(ev.value);
-                    ++out_count;
-                } else if (ev.type == EV_ABS || ev.type == EV_KEY || ev.type == EV_SYN) {
-                    out_events[out_count] = ev;
-                    ++out_count;
-                }
-            }
-
-            if (out_count > 0 && uinput_wheel.isOpen()) {
-                uinput_wheel.sendEvents(out_events, out_count);
-            }
-        }
+        runWheelForwardingLoop(wheel_link, uinput_wheel, g_running);
     });
 
     // Thread 4: Automatic Wine Telemetry Bridge Supervisor
@@ -920,6 +932,42 @@ int main(int argc, char** argv)
         }
     });
 
+    // Thread 5: Physical Wheel Supervisor. Reattaches the wheel when it is
+    // plugged back in, or powered on after the daemon started.
+    std::thread wheel_thread;
+    if (!no_evdev) {
+        WheelSupervisorConfig wheel_config;
+        wheel_config.preferred_path = preferred_device;
+        wheel_config.running = &g_running;
+        wheel_config.before_activate = [&]() {
+            // The virtual wheel copies the physical wheel's pedals and buttons,
+            // which is impossible until the first wheel shows up. Later
+            // reconnects must not rebuild it: a running game would lose the wheel.
+            if (virtual_wheel_cloned) {
+                return;
+            }
+            virtual_rebuild.done.store(false, std::memory_order_relaxed);
+            virtual_rebuild.source_fd.store(wheel_link.fd(), std::memory_order_release);
+            while (!virtual_rebuild.done.load(std::memory_order_acquire) &&
+                   g_running.load(std::memory_order_relaxed)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            if (!virtual_rebuild.ok.load(std::memory_order_relaxed)) {
+                if (g_running.load(std::memory_order_relaxed)) {
+                    std::fprintf(stderr, "[irffbd] Warning: could not rebuild the virtual wheel for the connected wheel\n");
+                }
+                return;
+            }
+            virtual_wheel_cloned = true;
+            std::printf("[irffbd] Rebuilt virtual wheel with the connected wheel's pedals and buttons: %s\n",
+                        uinput_wheel.eventDevicePath().c_str());
+        };
+        wheel_config.on_change = [&]() { publishWheelStatus(); };
+        // The config is block-scoped, so the thread must own its copy.
+        wheel_thread = std::thread(
+            [wheel_config, &wheel_link]() { runWheelSupervisorLoop(wheel_link, wheel_config); });
+    }
+
     // Main Thread: IPC Server & Profile Persistence Loop (~25-30 Hz telemetry stream)
     auto snapshotTelemetry = [&]() -> IpcTelemetryState {
         IpcTelemetryState st;
@@ -961,13 +1009,13 @@ int main(int argc, char** argv)
         return shared_config.load();
     };
     callbacks.on_client_connected = [&](int client_fd) {
-        ipc.sendStatus(client_fd, status_state);
+        ipc.sendStatus(client_fd, snapshotStatus());
         ipc.sendSettings(client_fd, snapshotCar(), shared_config.load());
         ipc.sendTelemetry(client_fd, snapshotTelemetry());
         ipc.sendCalibrations(client_fd, cal_db.profileNames());
     };
     callbacks.on_get_state = [&](int client_fd) {
-        ipc.sendStatus(client_fd, status_state);
+        ipc.sendStatus(client_fd, snapshotStatus());
         ipc.sendSettings(client_fd, snapshotCar(), shared_config.load());
         ipc.sendTelemetry(client_fd, snapshotTelemetry());
         ipc.sendCalibrations(client_fd, cal_db.profileNames());
@@ -1009,6 +1057,10 @@ int main(int argc, char** argv)
             ipc.broadcastSettings(snapshotCar(), shared_config.load());
         }
 
+        if (status_dirty.exchange(false, std::memory_order_relaxed)) {
+            ipc.broadcastStatus(snapshotStatus());
+        }
+
         if (now - last_telem_broadcast >= kTelemInterval) {
             ipc.broadcastTelemetry(snapshotTelemetry());
             last_telem_broadcast = now;
@@ -1041,8 +1093,11 @@ int main(int argc, char** argv)
     if (bridge_thread.joinable()) {
         bridge_thread.join();
     }
+    if (wheel_thread.joinable()) {
+        wheel_thread.join();
+    }
     uinput_wheel.destroy();
-    evdev_wheel.close();
+    wheel_link.close();
 
     return 0;
 }

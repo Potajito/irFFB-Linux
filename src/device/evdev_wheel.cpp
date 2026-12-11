@@ -77,6 +77,7 @@ std::vector<EvdevDeviceInfo> EvdevWheel::enumerateFfDevices()
 
         BitArray<EV_MAX> ev_bits{};
         BitArray<FF_MAX> ff_bits{};
+        BitArray<ABS_MAX> abs_bits{};
         if (::ioctl(fd, EVIOCGBIT(0, sizeof(ev_bits)), ev_bits) >= 0 &&
             testBit(EV_FF, ev_bits) &&
             ::ioctl(fd, EVIOCGBIT(EV_FF, sizeof(ff_bits)), ff_bits) >= 0 &&
@@ -85,6 +86,9 @@ std::vector<EvdevDeviceInfo> EvdevWheel::enumerateFfDevices()
             EvdevDeviceInfo info;
             info.event_num = entry.num;
             info.path = entry.path;
+            info.has_abs_x =
+                ::ioctl(fd, EVIOCGBIT(EV_ABS, sizeof(abs_bits)), abs_bits) >= 0 &&
+                testBit(ABS_X, abs_bits);
 
             char name_buf[256] = "Unknown";
             if (::ioctl(fd, EVIOCGNAME(sizeof(name_buf)), name_buf) >= 0) {
@@ -238,11 +242,16 @@ int32_t EvdevWheel::pollPositionNormalized()
 
 int32_t EvdevWheel::normalizeAbsX(int32_t raw) const noexcept
 {
-    const int64_t span = static_cast<int64_t>(abs_max_) - static_cast<int64_t>(abs_min_);
+    return normalizeAxis(raw, abs_min_, abs_max_);
+}
+
+int32_t EvdevWheel::normalizeAxis(int32_t raw, int32_t min, int32_t max) noexcept
+{
+    const int64_t span = static_cast<int64_t>(max) - static_cast<int64_t>(min);
     if (span <= 0) {
         return 0;
     }
-    const double norm = static_cast<double>(raw - abs_min_) / static_cast<double>(span);
+    const double norm = static_cast<double>(raw - min) / static_cast<double>(span);
     const int32_t scaled = static_cast<int32_t>(std::lround(norm * 65535.0)) - 32768;
     return std::clamp(scaled, -32768, 32767);
 }

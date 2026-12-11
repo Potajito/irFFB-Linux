@@ -19,6 +19,7 @@ struct EvdevDeviceInfo
     int max_effects = 0;
     bool has_constant = false;
     bool has_gain = false;
+    bool has_abs_x = false; // exposes a steering axis
 };
 
 class EvdevWheel
@@ -56,6 +57,9 @@ public:
     // Updates cached raw abs value and normalizes raw abs value.
     void updateAbsX(int32_t raw) noexcept { last_abs_x_.store(raw, std::memory_order_relaxed); }
     int32_t normalizeAbsX(int32_t raw) const noexcept;
+
+    // Maps an axis value from [min, max] onto the virtual wheel's [-32768, 32767].
+    static int32_t normalizeAxis(int32_t raw, int32_t min, int32_t max) noexcept;
 
     static int16_t diToEvdev(int32_t force_di) noexcept;
     static int32_t evdevToDi(int32_t force_evdev) noexcept;
